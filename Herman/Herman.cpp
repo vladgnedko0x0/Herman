@@ -19,6 +19,7 @@
 #include <atomic>
 #include <random>
 #pragma comment(lib, "Crypt32.lib")
+#pragma comment(lib, "Advapi32.lib")
 
 using namespace std;
 
@@ -68,6 +69,25 @@ thread_local std::mt19937 tl_rng{ std::random_device{}() };
 thread_local std::uniform_int_distribution<unsigned short> tl_dist{ 0, 255 };
 
 static std::mutex g_consoleMutex;
+
+// ═══════════════════════════════════════════════════════════════
+//  ЮНИКОД: весь код работает с std::wstring (UTF-16) и *W-функциями
+//  WinAPI. Это ключевое исправление — ANSI-функции (*A) не умеют
+//  представлять кириллицу и прочие не-ASCII имена в системной кодовой
+//  странице, из-за чего такие файлы и папки пропускались.
+//
+//  toUtf8() нужен только для вывода в консоль и для хэширования имени
+//  (чтобы MD5 детерминированно покрывал любые символы пути).
+// ═══════════════════════════════════════════════════════════════
+static std::string toUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int len = WideCharToMultiByte(CP_UTF8, 0, w.data(),
+        static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string out(static_cast<size_t>(len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+        out.data(), len, nullptr, nullptr);
+    return out;
+}
 
 // ═══════════════════════════════════════════════════════════════
 //  ОПТИМИЗАЦИЯ 4: Thread Pool вместо «один поток на файл»
@@ -127,15 +147,25 @@ private:
 };
 
 // ═══════════════════════════════════════════════════════════════
-//  MD5: логика та же, буфер чтения 4 КБ вместо 1 КБ (меньше syscalls)
-//  Также исправлен баг оригинала: последний неполный чанк не читался
-//  при file.read() && gcount() > 0, потому что failbit взводился раньше.
+//  MD5: hex-представление 16-байтового дайджеста
 // ═══════════════════════════════════════════════════════════════
-std::string calculateMD5(const std::string& filepath) {
+static std::string md5ToHex(const BYTE hash[16]) {
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (int i = 0; i < 16; ++i)
+        oss << std::setw(2) << static_cast<unsigned>(hash[i]);
+    return oss.str();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  MD5 файла: хэшируем имя пути (в UTF-8) + содержимое файла.
+//  Поведение оригинала сохранено, но путь теперь юникодный.
+// ═══════════════════════════════════════════════════════════════
+std::string calculateMD5(const std::wstring& filepath) {
     std::ifstream file(filepath, std::ios::binary);
     if (!file) {
         std::lock_guard<std::mutex> lk(g_consoleMutex);
-        std::cerr << "MD5: cannot open " << filepath << '\n';
+        std::cerr << "MD5: cannot open " << toUtf8(filepath) << '\n';
         return {};
     }
 
@@ -148,10 +178,11 @@ std::string calculateMD5(const std::string& filepath) {
         CryptReleaseContext(hProv, 0); return {};
     }
 
-    // Хэшируем имя файла (поведение оригинала сохранено)
+    // Хэшируем имя файла (UTF-8 байты пути — покрывает любой алфавит)
+    const std::string u8path = toUtf8(filepath);
     CryptHashData(hHash,
-        reinterpret_cast<const BYTE*>(filepath.c_str()),
-        static_cast<DWORD>(filepath.size()), 0);
+        reinterpret_cast<const BYTE*>(u8path.c_str()),
+        static_cast<DWORD>(u8path.size()), 0);
 
     char buf[4096]; // 4 KB вместо 1 KB
     while (true) {
@@ -164,25 +195,45 @@ std::string calculateMD5(const std::string& filepath) {
     BYTE hash[16]; DWORD len = 16;
     CryptGetHashParam(hHash, HP_HASHVAL, hash, &len, 0);
 
-    std::ostringstream oss;
-    oss << std::hex << std::setfill('0');
-    for (DWORD i = 0; i < len; ++i)
-        oss << std::setw(2) << static_cast<unsigned>(hash[i]);
-
     CryptDestroyHash(hHash);
     CryptReleaseContext(hProv, 0);
-    return oss.str();
+    return md5ToHex(hash);
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  Ядро: оптимизированная перезапись Гутмана
+//  MD5 имени (для папок): содержимого нет, хэшируем UTF-8 полного пути.
 // ═══════════════════════════════════════════════════════════════
-void GutmannEncrypt(const std::string& filepath, int fileNo) {
+std::string md5OfName(const std::wstring& fullPath) {
+    HCRYPTPROV hProv = 0;
+    if (!CryptAcquireContext(&hProv, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT))
+        return {};
+    HCRYPTHASH hHash = 0;
+    if (!CryptCreateHash(hProv, CALG_MD5, 0, 0, &hHash)) {
+        CryptReleaseContext(hProv, 0); return {};
+    }
+
+    const std::string u8 = toUtf8(fullPath);
+    CryptHashData(hHash,
+        reinterpret_cast<const BYTE*>(u8.c_str()),
+        static_cast<DWORD>(u8.size()), 0);
+
+    BYTE hash[16]; DWORD len = 16;
+    CryptGetHashParam(hHash, HP_HASHVAL, hash, &len, 0);
+
+    CryptDestroyHash(hHash);
+    CryptReleaseContext(hProv, 0);
+    return md5ToHex(hash);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  Ядро: оптимизированная перезапись Гутмана (юникодный путь)
+// ═══════════════════════════════════════════════════════════════
+void GutmannEncrypt(const std::wstring& filepath, int fileNo) {
     try {
         std::fstream file(filepath, std::ios::in | std::ios::out | std::ios::binary);
         if (!file) {
             std::lock_guard<std::mutex> lk(g_consoleMutex);
-            std::cerr << "Cannot open: " << filepath << '\n';
+            std::cerr << "Cannot open: " << toUtf8(filepath) << '\n';
             return;
         }
 
@@ -190,95 +241,163 @@ void GutmannEncrypt(const std::string& filepath, int fileNo) {
         const auto fileSize = file.tellg();
         file.seekg(0, std::ios::beg);
 
-        if (fileSize <= 0) return;
+        if (fileSize > 0) {
+            std::vector<uint8_t> buffer(static_cast<size_t>(fileSize));
+            file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
 
-        std::vector<uint8_t> buffer(static_cast<size_t>(fileSize));
-        file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
+            // ── КЛЮЧЕВАЯ ОПТИМИЗАЦИЯ ────────────────────────────────────────
+            // Оригинал: 33 вложенных цикла по всему файлу = O(fileSize * 33)
+            //           + strtol() в каждой итерации внутреннего цикла
+            // Теперь:   1 проход = O(fileSize), доказательство выше (kXorMask)
+            // ────────────────────────────────────────────────────────────────
+            for (uint8_t& b : buffer)
+                b = static_cast<uint8_t>(tl_dist(tl_rng)) ^ kXorMask;
 
-        // ── КЛЮЧЕВАЯ ОПТИМИЗАЦИЯ ────────────────────────────────────────
-        // Оригинал: 33 вложенных цикла по всему файлу = O(fileSize * 33)
-        //           + strtol() в каждой итерации внутреннего цикла
-        // Теперь:   1 проход = O(fileSize), доказательство выше (kXorMask)
-        // ────────────────────────────────────────────────────────────────
-        for (uint8_t& b : buffer)
-            b = static_cast<uint8_t>(tl_dist(tl_rng)) ^ kXorMask;
-
-        file.seekp(0, std::ios::beg);
-        file.write(reinterpret_cast<const char*>(buffer.data()), fileSize);
+            file.seekp(0, std::ios::beg);
+            file.write(reinterpret_cast<const char*>(buffer.data()), fileSize);
+        }
         file.close();
 
         // Переименование файла в MD5-хэш (поведение оригинала сохранено)
-        const std::string dir = filepath.substr(0, filepath.find_last_of("\\/"));
+        const std::wstring::size_type slash = filepath.find_last_of(L"\\/");
+        const std::wstring dir = (slash == std::wstring::npos)
+            ? std::wstring() : filepath.substr(0, slash);
         const std::string md5name = calculateMD5(filepath);
-        const std::string newPath = dir + "/" + md5name;
-        std::rename(filepath.c_str(), newPath.c_str());
+        if (md5name.empty()) return;
+
+        const std::wstring md5w(md5name.begin(), md5name.end()); // hex → ASCII, безопасно
+        const std::wstring newPath = dir.empty() ? md5w : (dir + L"\\" + md5w);
+
+        // MoveFileW корректно работает с любыми юникодными путями
+        if (!MoveFileW(filepath.c_str(), newPath.c_str())) {
+            std::lock_guard<std::mutex> lk(g_consoleMutex);
+            std::cerr << "Rename failed: " << toUtf8(filepath) << '\n';
+            return;
+        }
 
         {
             std::lock_guard<std::mutex> lk(g_consoleMutex);
-            std::cout << "No" << fileNo << " Guttmann success: " << filepath
+            std::cout << "No" << fileNo << " Guttmann success: " << toUtf8(filepath)
                 << "\nNew name: " << md5name << "\n\n";
         }
     }
     catch (const std::exception& e) {
         std::lock_guard<std::mutex> lk(g_consoleMutex);
-        std::cerr << "Exception [" << filepath << "]: " << e.what() << '\n';
+        std::cerr << "Exception [" << toUtf8(filepath) << "]: " << e.what() << '\n';
     }
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  ОПТИМИЗАЦИЯ 5: atomic<int> counter вместо int по значению
-//  Оригинал передавал int по значению в рекурсию → счётчик сбрасывался
-//  в каждой подпапке. Atomic даёт корректный глобальный счётчик.
+//  Рекурсивный сбор путей.
+//  Файлы и папки собираем ОТДЕЛЬНО, чтобы:
+//    1) сначала обработать/переименовать все файлы (пути папок ещё валидны);
+//    2) затем переименовать папки СНИЗУ ВВЕРХ (сначала самые глубокие),
+//       иначе переименование родителя обрушит пути потомков.
+//  dirs сохраняются в порядке обхода (родитель раньше ребёнка); позже
+//  мы переименовываем их в обратном порядке.
 // ═══════════════════════════════════════════════════════════════
-void processDirectory(const std::string& dirPath,
-    std::atomic<int>& counter,
-    ThreadPool& pool)
+void collectPaths(const std::wstring& dirPath,
+    std::vector<std::wstring>& files,
+    std::vector<std::wstring>& dirs)
 {
-    WIN32_FIND_DATAA fd;
-    HANDLE hFind = FindFirstFileA((dirPath + "\\*").c_str(), &fd);
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW((dirPath + L"\\*").c_str(), &fd);
     if (hFind == INVALID_HANDLE_VALUE) {
         std::lock_guard<std::mutex> lk(g_consoleMutex);
-        std::cerr << "Cannot open dir: " << dirPath << '\n';
+        std::cerr << "Cannot open dir: " << toUtf8(dirPath) << '\n';
         return;
     }
 
     do {
-        const std::string name = fd.cFileName;
-        if (name == "." || name == "..") continue;
+        const std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
 
-        const std::string fullPath = dirPath + "\\" + name;
+        const std::wstring fullPath = dirPath + L"\\" + name;
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            processDirectory(fullPath, counter, pool);
+            dirs.push_back(fullPath);
+            collectPaths(fullPath, files, dirs);
         }
         else {
-            const int no = ++counter;
-            // Захватываем строку по значению — безопасно для lambda в пуле
-            pool.enqueue([fullPath, no] { GutmannEncrypt(fullPath, no); });
+            files.push_back(fullPath);
         }
-    } while (FindNextFileA(hFind, &fd));
+    } while (FindNextFileW(hFind, &fd));
 
     FindClose(hFind);
 }
 
+// ═══════════════════════════════════════════════════════════════
+//  Переименование папки в MD5-хэш её имени.
+// ═══════════════════════════════════════════════════════════════
+void encryptFolderName(const std::wstring& dirPath, int folderNo) {
+    const std::wstring::size_type slash = dirPath.find_last_of(L"\\/");
+    const std::wstring parent = (slash == std::wstring::npos)
+        ? std::wstring() : dirPath.substr(0, slash);
+
+    const std::string md5name = md5OfName(dirPath);
+    if (md5name.empty()) return;
+
+    const std::wstring md5w(md5name.begin(), md5name.end());
+    const std::wstring newPath = parent.empty() ? md5w : (parent + L"\\" + md5w);
+
+    if (!MoveFileW(dirPath.c_str(), newPath.c_str())) {
+        std::lock_guard<std::mutex> lk(g_consoleMutex);
+        std::cerr << "Folder rename failed: " << toUtf8(dirPath) << '\n';
+        return;
+    }
+
+    std::lock_guard<std::mutex> lk(g_consoleMutex);
+    std::cout << "Dir" << folderNo << " renamed: " << toUtf8(dirPath)
+        << "\nNew name: " << md5name << "\n\n";
+}
+
 int main() {
+    // Консоль в UTF-8, чтобы кириллица в путях выводилась корректно
+    SetConsoleOutputCP(CP_UTF8);
+
     std::string raw;
     std::cout << "Enter path to folder: ";
     std::getline(std::cin, raw);
 
     // Убираем кавычки (drag-and-drop из проводника)
-    std::string path;
-    path.reserve(raw.size());
-    for (char c : raw) if (c != '"') path += c;
+    std::string path8;
+    path8.reserve(raw.size());
+    for (char c : raw) if (c != '"') path8 += c;
 
-    // hardware_concurrency() = число логических ядер CPU
-    // Для I/O-bound задач можно умножить на 2, но одного ядра/поток достаточно
-    const size_t numThreads = std::max(1u, std::thread::hardware_concurrency());
-    ThreadPool pool(numThreads);
-    std::atomic<int> counter{ 0 };
+    // Ввод из консоли приходит в OEM/ANSI-кодировке консоли → в UTF-16.
+    // Берём текущую кодовую страницу ввода консоли.
+    std::wstring path;
+    if (!path8.empty()) {
+        const UINT inCp = GetConsoleCP();
+        int wlen = MultiByteToWideChar(inCp, 0, path8.data(),
+            static_cast<int>(path8.size()), nullptr, 0);
+        path.resize(static_cast<size_t>(wlen));
+        MultiByteToWideChar(inCp, 0, path8.data(),
+            static_cast<int>(path8.size()), path.data(), wlen);
+    }
 
-    processDirectory(path, counter, pool);
+    // Соберём все пути заранее
+    std::vector<std::wstring> files, dirs;
+    collectPaths(path, files, dirs);
 
-    // Деструктор pool автоматически дождётся всех задач (join внутри)
-    std::cout << "\nDone. Processed " << counter.load() << " file(s).\n";
+    // ── Фаза 1: шифруем все файлы (ни один не пропускаем) ──
+    {
+        const size_t numThreads = std::max(1u, std::thread::hardware_concurrency());
+        ThreadPool pool(numThreads);
+        std::atomic<int> counter{ 0 };
+
+        for (const auto& f : files) {
+            const int no = ++counter;
+            pool.enqueue([f, no] { GutmannEncrypt(f, no); });
+        }
+        // Выход из scope → деструктор pool дождётся всех файловых задач
+    }
+
+    // ── Фаза 2: шифруем имена папок снизу вверх (глубокие первыми) ──
+    int folderNo = 0;
+    for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
+        encryptFolderName(*it, ++folderNo);
+
+    std::cout << "\nDone. Processed " << files.size() << " file(s), "
+        << dirs.size() << " folder(s).\n";
     return 0;
 }
